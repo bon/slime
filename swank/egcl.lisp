@@ -129,6 +129,138 @@
       (load artifact))
     (values artifact warnings-p failure-p)))
 
+;;;; Debugging
+
+(defun make-invoke-debugger-hook (hook)
+  (when hook
+    (lambda (condition old-hook)
+      (funcall hook condition old-hook))))
+
+(defimplementation install-debugger-globally (function)
+  (setq egcl-ext:*invoke-debugger-hook*
+        (make-invoke-debugger-hook function)))
+
+(defimplementation call-with-debugger-hook (hook fun)
+  (let ((egcl-ext:*invoke-debugger-hook* (make-invoke-debugger-hook hook)))
+    (funcall fun)))
+
+(defimplementation call-with-debugging-environment (debugger-loop-fn)
+  (egcl-ext:call-with-debugging-environment debugger-loop-fn))
+
+(defimplementation compute-backtrace (start end)
+  (egcl-ext:compute-backtrace start end))
+
+(defimplementation print-frame (frame stream)
+  (egcl-ext:print-frame frame stream))
+
+(defun frame-by-number (index)
+  (nth index (egcl-ext:compute-backtrace 0 nil)))
+
+(defimplementation frame-source-location (frame-number)
+  (let ((frame (frame-by-number frame-number)))
+    (or (and frame
+             (multiple-value-bind (form file line column same)
+                 (egcl-ext:frame-operation-source frame)
+               (declare (ignore form))
+               (when (and same file line)
+                 (make-location `(:file ,file)
+                                `(:line ,line ,(or column 0))))))
+        (let ((function (and frame (egcl-ext:frame-function frame))))
+          (and function
+               (multiple-value-bind (file pos)
+                   (egcl-ext:definition-source function)
+                 (when file
+                   (make-location `(:file ,file)
+                                  `(:position ,(1+ (or pos 0))))))))
+        (make-error-location "No source location for frame ~D"
+                             frame-number))))
+
+(defimplementation frame-locals (frame-number)
+  (declare (ignore frame-number))
+  '())
+
+(defimplementation frame-var-value (frame-number var-id)
+  (declare (ignore frame-number var-id))
+  nil)
+
+(defimplementation frame-call (frame-number)
+  (let ((frame (frame-by-number frame-number)))
+    (if frame
+        (with-output-to-string (stream)
+          (egcl-ext:print-frame frame stream))
+        "")))
+
+;;;; Introspection
+
+(defimplementation arglist (name)
+  (multiple-value-bind (lambda-list available)
+      (handler-case (egcl-ext:function-lambda-list name)
+        (error () (values nil nil)))
+    (if available lambda-list :not-available)))
+
+(defimplementation describe-symbol-for-emacs (symbol)
+  (let ((result '()))
+    (flet ((doc (kind)
+             (handler-case
+                 (or (documentation symbol kind) :not-documented)
+               (error () :not-documented)))
+           (add (key value)
+             (when value (setf result (list* key value result)))))
+      (add :variable (when (boundp symbol) (doc 'variable)))
+      (when (fboundp symbol)
+        (add (cond ((special-operator-p symbol) :special-operator)
+                   ((macro-function symbol) :macro)
+                   ((typep (fdefinition symbol) 'generic-function)
+                    :generic-function)
+                   (t :function))
+             (doc 'function)))
+      (when (and (symbolp symbol) (fboundp `(setf ,symbol)))
+        (add :setf (doc 'function)))
+      (when (find-class symbol nil)
+        (add :class (doc 'type)))
+      result)))
+
+(defimplementation describe-definition (name type)
+  (or (handler-case
+          (case type
+            (:variable (documentation name 'variable))
+            (:function (documentation name 'function))
+            (:class (documentation (find-class name) 'class))
+            (t nil))
+        (error () nil))
+      :not-documented))
+
+(defun definition-dspec (kind name)
+  (case kind
+    (:function `(defun ,name))
+    (:generic-function `(defgeneric ,name))
+    (:macro `(defmacro ,name))
+    (:compiler-macro `(define-compiler-macro ,name))
+    (:variable `(defvar ,name))
+    (:constant `(defconstant ,name))
+    (:symbol-macro `(define-symbol-macro ,name))
+    (:class `(defclass ,name))
+    (:structure `(defstruct ,name))
+    (:condition `(define-condition ,name))
+    (:type `(deftype ,name))
+    (:setf-expander `(define-setf-expander ,name))
+    (:method-combination `(define-method-combination ,name))
+    (:package `(defpackage ,name))
+    (t (list kind name))))
+
+(defimplementation find-definitions (name)
+  (let ((kinds '(:function :generic-function :macro :compiler-macro
+                 :variable :constant :class :condition :structure :type
+                 :setf-expander :method-combination :package)))
+    (loop for kind in kinds
+          for (file pos) = (multiple-value-list
+                            (ignore-errors
+                             (egcl-ext:definition-source name kind)))
+          when file
+            collect `(,(definition-dspec kind name)
+                      ,(make-location `(:file ,file)
+                                      `(:position ,(1+ (or pos 0))))))))
+
 ;;;; Gray streams
 
 (defimplementation gray-package-name ()
