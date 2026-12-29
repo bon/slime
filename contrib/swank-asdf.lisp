@@ -313,7 +313,10 @@ install a recent release of ASDF and in your ~~/.swank.lisp specify:
   (clrhash *pathname-component*))
 
 (defun register-system-pathnames (system)
-  (map-system-components 'register-component-pathname system))
+  ;; MAP-SYSTEMS already passes the system object; looking it up again by
+  ;; name can trigger registry searches for preloaded systems.
+  (ignore-errors
+    (map-component-subcomponents 'register-component-pathname system)))
 
 (defun recompute-pathname-component-table ()
   (clear-pathname-component-table)

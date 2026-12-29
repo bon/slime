@@ -11,6 +11,21 @@
 
 (in-package swank/egcl)
 
+;;;; Swank-mop
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (import-swank-mop-symbols
+   :egcl-mop
+   '(:slot-definition-documentation
+     :class-name :method-qualifiers
+     :standard-generic-function :standard-method :standard-class))
+  (import-to-swank-mop
+   '(cl:class-name cl:method-qualifiers
+     cl:standard-generic-function cl:standard-method cl:standard-class))
+  (defun swank-mop:slot-definition-documentation (slot)
+    (declare (ignore slot))
+    nil))
+
 ;;;; Communication style
 
 (defimplementation preferred-communication-style ()
@@ -39,17 +54,35 @@
   (if (integerp socket) socket (egcl::%socket-fd socket)))
 
 (defimplementation wait-for-input (streams &optional timeout)
-  ;; The ready streams, or NIL on timeout. TIMEOUT: NIL blocks, T polls once, a
-  ;; real is seconds. The nil-style serve loop waits on a single stream, which
-  ;; is why that case can block in the runtime rather than spin here.
-  (let ((milliseconds (cond ((null timeout) nil)
-                            ((eq timeout t) 0)
-                            (t (max 0 (round (* timeout 1000)))))))
-    (if (and streams (null (cdr streams)))
-        (when (egcl::%socket-wait-for-input (car streams) milliseconds)
-          streams)
-        (remove-if-not (lambda (stream) (egcl::%socket-wait-for-input stream 0))
-                       streams))))
+  ;; STREAMS mixes socket streams with the inferior Lisp's stdin, which is
+  ;; an ordinary stream. Poll both the sockets and LISTEN on other streams.
+  (let ((deadline (and (numberp timeout)
+                       (not (eq timeout t))
+                       (+ (float-time) timeout))))
+    (flet ((ready-p (stream)
+             (if (typep stream 'egcl-sockets:socket-stream)
+                 (egcl::%socket-wait-for-input stream 0)
+                 (listen stream))))
+      (loop
+        (let ((ready (remove-if-not #'ready-p streams)))
+          (when ready (return ready)))
+        (cond ((eq timeout t) (return nil))
+              ((and deadline (>= (float-time) deadline))
+               (return nil)))
+        (let ((sockets (remove-if-not
+                        (lambda (stream)
+                          (typep stream 'egcl-sockets:socket-stream))
+                        streams)))
+          (if sockets
+              (let ((wait (if deadline
+                              (min 50 (max 1 (round
+                                              (* 1000 (- deadline
+                                                         (float-time))))))
+                            50)))
+                (egcl::%socket-wait-for-any sockets wait))
+            (sleep (if deadline
+                       (min 0.05 (max 0 (- deadline (float-time))))
+                     0.05))))))))
 
 ;;;; Streams
 
@@ -62,7 +95,7 @@
 ;;;; Process
 
 (defimplementation getpid ()
-  (egcl::%getpid))
+  (egcl-posix:getpid))
 
 (defimplementation quit-lisp ()
   (egcl::%exit 0))
